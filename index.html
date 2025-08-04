@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Go WASM Face Detection and Upload</title>
+    <style>
+        body { font-family: sans-serif; text-align: center; margin-top: 50px; }
+        #preview { max-width: 300px; margin-top: 20px; border: 1px solid #ccc; }
+        #result { max-width: 256px; margin-top: 20px; border: 2px solid green; }
+        #status { margin-top: 15px; font-weight: bold; }
+        .success { color: green; }
+        .error { color: red; }
+        .info { color: blue; }
+    </style>
+</head>
+<body>
+    <h1>Go/WASM Face Cropper (Pigo) & Uploader</h1>
+    <p>Select an image to detect and crop a face, then upload it.</p>
+    <input type="file" id="imageInput" accept="image/*" disabled>
+    <hr>
+    <h3>Original Preview:</h3>
+    <img id="preview" src="" alt="Image Preview">
+    <h3>Result (Cropped WebP):</h3>
+    <div id="status" class="info">Loading Application...</div>
+    <img id="result" src="" alt="Processing Result">
+
+    <script src="wasm_exec.js"></script>
+    <script>
+        const statusDiv = document.getElementById('status'); // Renamed to avoid conflict with future Go 'status'
+        const imageInput = document.getElementById('imageInput');
+        const previewImg = document.getElementById('preview');
+        const resultImg = document.getElementById('result');
+        
+        // This function would be provided by your Go WASM code and called from Go's main()
+        // It signals to JavaScript that the WASM module is ready to accept commands.
+        window.onGoWasmReady = function() {
+            console.log("Go WASM has signaled it is ready.");
+            // Fetch the facefinder cascade file needed by Pigo
+            fetch('facefinder')
+                .then(response => {
+                    if (!response.ok) {
+                        statusDiv.className = 'error';
+                        throw new Error(`Could not find facefinder file: ${response.statusText || response.status}`);
+                    }
+                    return response.arrayBuffer();
+                })
+                .then(bytes => {
+                    // Call a Go function (exposed via syscall/js) to load the classifier
+                    // 'loadClassifier' should be defined in your Go WASM code and accept Uint8Array
+                    if (typeof loadClassifier === 'function') {
+                        loadClassifier(new Uint8Array(bytes));
+                        console.log("Pigo cascade file loaded into Go.");
+                        initializeApp();
+                    } else {
+                        statusDiv.className = 'error';
+                        throw new Error('Go function loadClassifier is not defined.');
+                    }
+                })
+                .catch(err => {
+                    console.error("Error loading cascade file or Go function:", err);
+                    statusDiv.className = 'error';
+                    statusDiv.textContent = `Error: Could not load facefinder model: ${err.message}`;
+                });
+        };
+
+        function initializeApp() {
+            statusDiv.className = 'info';
+            statusDiv.textContent = 'Ready. Select an image.';
+            imageInput.disabled = false;
+            console.log("Application is ready.");
+        }
+        
+        // Load the WebAssembly module
+        const go = new Go();
+        WebAssembly.instantiateStreaming(fetch("main.wasm"), go.importObject)
+            .then(result => {
+                go.run(result.instance);
+                // Call onGoWasmReady after Go Wasm has started running and exposed its functions
+                // (Assuming your Go main() calls this global JS function)
+                // If not, you might need to call onGoWasmReady manually here if 'loadClassifier' is exposed immediately
+                // or ensure your Go code signals readiness.
+            })
+            .catch(err => {
+                console.error("WASM loading error:", err);
+                statusDiv.className = 'error';
+                statusDiv.textContent = `Error loading WASM: ${err.message}`;
+            });
+
+        // Event listener for image input change
+        imageInput.addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            resultImg.src = ''; // Clear previous result
+            previewImg.src = URL.createObjectURL(file); // Display original preview
+            statusDiv.className = 'info';
+            statusDiv.textContent = 'Processing image for face detection...';
+
+            const fileReader = new FileReader();
+            fileReader.onload = async (event) => {
+                const imageData = new Uint8Array(event.target.result);
+                
+                // Call the Go WASM function to detect and crop
+                // 'detectAndCrop' should be defined in your Go WASM code and return a Uint8Array (webp data) or null
+                if (typeof detectAndCrop === 'function') {
+                    const resultWebpData = detectAndCrop(imageData); 
+
+                    if (resultWebpData && resultWebpData.length > 0) {
+                        const blob = new Blob([resultWebpData], { type: 'image/webp' });
+                        resultImg.src = URL.createObjectURL(blob); // Display cropped WebP
+                        statusDiv.className = 'info';
+                        statusDiv.textContent = 'Face detected and cropped. Attempting to upload...';
+
+                        // Upload the generated WebP file to the server
+                        await uploadWebP(blob, 'cropped_face.webp'); 
+                    } else {
+                        statusDiv.className = 'error';
+                        statusDiv.textContent = 'No face detected or an error occurred during cropping.';
+                        console.error('No face detected or resultWebpData is empty.');
+                    }
+                } else {
+                    statusDiv.className = 'error';
+                    statusDiv.textContent = 'Error: Go function detectAndCrop is not defined.';
+                    console.error('Go function detectAndCrop is not defined.');
+                }
+            };
+            fileReader.readAsArrayBuffer(file);
+        });
+        
+        /**
+         * Uploads a Blob (WebP file) to the Node.js server.
+         * @param {Blob} blob The WebP image data as a Blob.
+         * @param {string} fileName The desired filename for the uploaded file.
+         */
+        async function uploadWebP(blob, fileName) {
+            statusDiv.className = 'info';
+            statusDiv.textContent = 'Uploading cropped WebP to server...';
+            const formData = new FormData();
+            formData.append('webpImage', blob, fileName); // 'webpImage' matches Multer field name
+
+            try {
+                const response = await fetch('http://localhost:3000/upload-webp', {
+                    method: 'POST',
+                    body: formData,
+                });
+
+                if (!response.ok) {
+                    const errorJson = await response.json().catch(() => null); // Try to parse JSON error
+                    const errorText = errorJson && errorJson.message ? errorJson.message : await response.text();
+                    throw new Error(`Upload failed with status ${response.status}: ${errorText}`);
+                }
+
+                const result = await response.json();
+                if (result.success) {
+                    statusDiv.className = 'success';
+                    statusDiv.innerHTML = `Upload Success! Server says: ${result.message}<br>
+                                            File Name: <strong>${result.fileName}</strong><br>
+                                            <a href="${result.filePath}" target="_blank">View Uploaded File</a>`;
+                    console.log('Upload successful:', result);
+                } else {
+                    statusDiv.className = 'error';
+                    statusDiv.textContent = `Upload failed: ${result.message}`;
+                    console.error('Upload failed:', result);
+                }
+            } catch (error) {
+                console.error('Error during upload:', error);
+                statusDiv.className = 'error';
+                statusDiv.textContent = `Upload Error: ${error.message}`;
+            }
+        }
+    </script>
+</body>
+</html>
